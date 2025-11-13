@@ -1,0 +1,322 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>حساب مساحة الأرض بالـ GPS (مطور)</title>
+    
+    <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+     integrity="sha256-p4NxAoJBhIIN+hmNHrzxH+iHTMzzKGWNsXjoBNjSBBk="
+     crossorigin=""/>
+    
+    <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+     integrity="sha256-20nQCchB9co0qIjJZRGuk2/4K6pQHOYefSFgRPvsefo="
+     crossorigin=""></script>
+    
+    <script src="https://unpkg.com/leaflet.geometryutil@0.10.2/src/leaflet.geometryutil.js"></script>
+
+    <style>
+        body { font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif; margin: 0; padding: 0; background-color: #f4f7f6; color: #333; direction: rtl; }
+        h1, h2, p { text-align: center; margin-bottom: 10px; }
+        h1 { color: #2c3e50; margin-top: 20px; }
+        p { color: #555; }
+        #map { height: 65vh; width: 90%; margin: 15px auto; border-radius: 8px; box-shadow: 0 4px 10px rgba(0,0,0,0.1); }
+        .controls { display: flex; justify-content: center; flex-wrap: wrap; padding: 10px; background-color: #fff; border-top: 1px solid #eee; }
+        button { 
+            font-size: 16px; 
+            padding: 12px 25px; 
+            margin: 8px; 
+            cursor: pointer; 
+            border: none; 
+            border-radius: 6px; 
+            transition: all 0.3s ease;
+            box-shadow: 0 2px 5px rgba(0,0,0,0.1);
+        }
+        button:hover { transform: translateY(-2px); box-shadow: 0 4px 8px rgba(0,0,0,0.15); }
+        button:disabled { background-color: #ccc; cursor: not-allowed; opacity: 0.7; transform: none; box-shadow: none; }
+
+        #startButton { background-color: #28a745; color: white; }
+        #startButton:hover:enabled { background-color: #218838; }
+        #stopButton { background-color: #dc3545; color: white; }
+        #stopButton:hover:enabled { background-color: #c82333; }
+        #clearButton { background-color: #007bff; color: white; }
+        #clearButton:hover:enabled { background-color: #0069d9; }
+
+        #status { 
+            text-align: center; 
+            font-size: 18px; 
+            color: #34495e; 
+            padding: 10px; 
+            margin-top: 10px; 
+            background-color: #e9ecef; 
+            border-radius: 5px; 
+            width: 88%; 
+            margin-left: auto; 
+            margin-right: auto; 
+            box-shadow: 0 1px 3px rgba(0,0,0,0.05);
+        }
+        #result { 
+            text-align: center; 
+            font-size: 22px; 
+            font-weight: bold; 
+            padding: 15px; 
+            color: #0056b3; 
+            background-color: #eaf6ff; 
+            border-radius: 8px; 
+            margin: 15px auto; 
+            width: 88%; 
+            box-shadow: 0 2px 5px rgba(0,0,0,0.1);
+        }
+        .info-item {
+            margin-bottom: 5px;
+            text-align: right;
+            direction: rtl;
+        }
+        .info-item strong {
+            display: inline-block;
+            min-width: 120px; /* لتنسيق أفضل للمعلومات */
+        }
+    </style>
+</head>
+<body>
+
+    <h1>🗺️ تطبيق الرفع المساحي بالـ GPS</h1>
+    <p>لإنشاء كروكي للموقع وحساب مساحته.</p>
+
+    <div class="controls">
+        <button id="startButton">▶️ بدء التسجيل</button>
+        <button id="stopButton" disabled>⏹️ إنهاء وحساب المساحة</button>
+        <button id="clearButton">🗑️ مسح الكل</button>
+    </div>
+    
+    <div id="status">الوضع: مستعد لبدء التسجيل.</div>
+    
+    <div id="result">
+        <div class="info-item"><strong>المساحة:</strong> 0 متر مربع</div>
+        <div class="info-item"><strong>عدد النقاط:</strong> 0</div>
+        <div class="info-item"><strong>دقة الـ GPS:</strong> غير معلوم</div>
+    </div>
+    
+    <div id="map"></div>
+
+    <script>
+        // --- متغيرات عامة ---
+        let map;
+        let isTracking = false;
+        let pathCoordinates = []; // مصفوفة لتخزين إحداثيات المسار
+        let polyline = null; // الخط الذي يُرسم أثناء المشي
+        let polygon = null; // المضلع النهائي
+        let startMarker = null; // علامة نقطة البداية
+        let endMarker = null;   // علامة نقطة النهاية
+        let watchId = null;     // معرّف عملية التتبع لإيقافها
+        let lastKnownAccuracy = 'غير معلوم';
+        const ACCURACY_THRESHOLD = 20; // متر، لتجاهل النقاط ذات الدقة المنخفضة جداً
+
+        // --- عناصر DOM ---
+        const startButton = document.getElementById('startButton');
+        const stopButton = document.getElementById('stopButton');
+        const clearButton = document.getElementById('clearButton');
+        const statusDiv = document.getElementById('status');
+        const resultDiv = document.getElementById('result');
+
+        // --- 1. تهيئة الخريطة ---
+        // تحديد موقع مبدئي (مثلاً: الرياض)
+        map = L.map('map').setView([24.7136, 46.6753], 15);
+        L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+            attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+            maxZoom: 19
+        }).addTo(map);
+
+        // --- 2. ربط الأزرار بالدوال ---
+        startButton.onclick = startTracking;
+        stopButton.onclick = stopTracking;
+        clearButton.onclick = clearMap;
+
+        // --- 3. دالة بدء التتبع ---
+        function startTracking() {
+            if (isTracking) return;
+
+            // تحديث حالة التطبيق
+            isTracking = true;
+            startButton.disabled = true;
+            stopButton.disabled = false;
+            clearButton.disabled = true; // لا يمكن مسح الخريطة أثناء التتبع
+            statusDiv.innerHTML = "الوضع: 🟢 جاري تتبع المسار... (ابقَ في مكان مفتوح)";
+            updateResultDisplay("0", "0", "جاري البحث عن الدقة...");
+
+            // مسح أي رسومات قديمة قبل البدء
+            clearMap(false); // لا تحدّث حالة الأزرار هنا
+
+            // إعدادات دقيقة للـ GPS
+            const options = {
+                enableHighAccuracy: true, // طلب أعلى دقة ممكنة
+                timeout: 20000,         // مهلة 20 ثانية للحصول على الموقع
+                maximumAge: 0           // لا تستخدم نتائج مخزنة مؤقتًا
+            };
+
+            // البدء في "مشاهدة" موقع المستخدم
+            watchId = navigator.geolocation.watchPosition(onSuccess, onError, options);
+        }
+
+        // --- 4. دالة إيقاف التتبع ---
+        function stopTracking() {
+            if (!isTracking) return;
+
+            // إيقاف مشاهدة الموقع
+            navigator.geolocation.clearWatch(watchId);
+            watchId = null;
+            isTracking = false;
+
+            // تحديث حالة الأزرار
+            startButton.disabled = false;
+            stopButton.disabled = true;
+            clearButton.disabled = false;
+
+            // التأكد من وجود عدد كافٍ من النقاط لرسم المضلع
+            if (pathCoordinates.length < 3) {
+                statusDiv.innerHTML = "الوضع: 🔴 خطأ: يجب تسجيل 3 نقاط على الأقل لرسم الكروكي وحساب المساحة.";
+                updateResultDisplay("0", pathCoordinates.length.toString(), lastKnownAccuracy);
+                return;
+            }
+            
+            statusDiv.innerHTML = "الوضع: ✅ انتهى التسجيل. تم رسم الكروكي.";
+
+            // رسم المضلع النهائي
+            // التأكد من إغلاق المضلع (آخر نقطة متصلة بأول نقطة)
+            const closedPath = [...pathCoordinates, pathCoordinates[0]]; 
+            polygon = L.polygon(closedPath, {
+                color: '#3388ff',    // لون أزرق للمضلع
+                fillColor: '#3388ff',// لون تعبئة أزرق فاتح
+                fillOpacity: 0.2,    // شفافية التعبئة
+                weight: 3
+            }).addTo(map);
+
+            // إضافة علامة نقطة النهاية (آخر نقطة مسجلة)
+            endMarker = L.marker(pathCoordinates[pathCoordinates.length - 1], {
+                icon: L.divIcon({
+                    className: 'custom-div-icon',
+                    html: '<div style="background-color: red; width: 15px; height: 15px; border-radius: 50%; border: 2px solid white;"></div>',
+                    iconSize: [15, 15],
+                    iconAnchor: [7.5, 7.5]
+                })
+            }).addTo(map).bindPopup("نقطة النهاية").openPopup();
+
+            // تكبير الخريطة لتناسب المضلع بالكامل
+            map.fitBounds(polygon.getBounds(), {padding: [50, 50]});
+
+            // حساب المساحة
+            const area = L.GeometryUtil.geodesicArea(pathCoordinates);
+            updateResultDisplay(area.toFixed(2), pathCoordinates.length.toString(), lastKnownAccuracy);
+        }
+
+        // --- 5. دالة مسح الخريطة والبيانات ---
+        function clearMap(updateButtons = true) {
+            // إزالة جميع الرسومات من الخريطة
+            if (polyline) map.removeLayer(polyline);
+            if (polygon) map.removeLayer(polygon);
+            if (startMarker) map.removeLayer(startMarker);
+            if (endMarker) map.removeLayer(endMarker);
+
+            polyline = null;
+            polygon = null;
+            startMarker = null;
+            endMarker = null;
+            pathCoordinates = [];
+            lastKnownAccuracy = 'غير معلوم';
+
+            // إذا لم يكن هناك تتبع نشط، قم بتحديث الأزرار
+            if (updateButtons && !isTracking) {
+                startButton.disabled = false;
+                stopButton.disabled = true;
+                clearButton.disabled = false;
+                statusDiv.innerHTML = "الوضع: مستعد لبدء التسجيل.";
+                updateResultDisplay("0", "0", "غير معلوم");
+            }
+        }
+
+        // --- 6. دالة النجاح (عند الحصول على إحداثيات جديدة) ---
+        function onSuccess(position) {
+            const lat = position.coords.latitude;
+            const lng = position.coords.longitude;
+            const accuracy = position.coords.accuracy; // دقة الـ GPS بالمتر
+
+            lastKnownAccuracy = `${accuracy.toFixed(2)} متر`;
+            updateResultDisplay("جاري الحساب...", pathCoordinates.length.toString(), lastKnownAccuracy);
+
+            // فلترة بسيطة: تجاهل النقاط ذات الدقة المنخفضة جداً
+            if (accuracy > ACCURACY_THRESHOLD && pathCoordinates.length > 0) {
+                statusDiv.innerHTML = `الوضع: 🟡 دقة الـ GPS منخفضة (${accuracy.toFixed(2)} متر). قد يؤثر على الرسم.`;
+                // لا نضيف النقطة إذا كانت الدقة سيئة وبعد أول نقطة
+                return; 
+            } else if (accuracy <= ACCURACY_THRESHOLD) {
+                statusDiv.innerHTML = `الوضع: 🟢 جاري تتبع المسار... (الدقة: ${accuracy.toFixed(2)} متر)`;
+            }
+
+            const latLng = [lat, lng];
+
+            // إضافة النقطة الجديدة للمسار
+            pathCoordinates.push(latLng);
+
+            // إذا كانت هذه هي أول نقطة، ضع علامة البداية
+            if (pathCoordinates.length === 1) {
+                startMarker = L.marker(latLng, {
+                    icon: L.divIcon({
+                        className: 'custom-div-icon',
+                        html: '<div style="background-color: green; width: 15px; height: 15px; border-radius: 50%; border: 2px solid white;"></div>',
+                        iconSize: [15, 15],
+                        iconAnchor: [7.5, 7.5]
+                    })
+                }).addTo(map).bindPopup("نقطة البداية").openPopup();
+            }
+
+            // تحديث الخط المرسوم
+            if (!polyline) {
+                polyline = L.polyline(pathCoordinates, {color: 'red', weight: 4}).addTo(map);
+            } else {
+                polyline.addLatLng(latLng);
+            }
+
+            // تحريك الخريطة لتتبع المستخدم
+            map.panTo(latLng);
+        }
+
+        // --- 7. دالة الخطأ (في حال فشل تحديد الموقع) ---
+        function onError(error) {
+            console.error("Geolocation Error:", error);
+            let errorMessage = "حدث خطأ في تحديد الموقع: ";
+            switch (error.code) {
+                case error.PERMISSION_DENIED:
+                    errorMessage += "الوصول للموقع مرفوض من قبل المستخدم. يرجى السماح له.";
+                    break;
+                case error.TIMEOUT:
+                    errorMessage += "انتهت مهلة البحث عن الموقع. حاول مرة أخرى في مكان مفتوح.";
+                    break;
+                case error.POSITION_UNAVAILABLE:
+                    errorMessage += "معلومات الموقع غير متاحة.";
+                    break;
+                default:
+                    errorMessage += "خطأ غير معروف.";
+                    break;
+            }
+            statusDiv.innerHTML = `الوضع: 🔴 ${errorMessage}`;
+            alert(errorMessage);
+            if (isTracking) {
+                stopTracking(); // إيقاف العملية إذا حدث خطأ أثناء التتبع
+            }
+        }
+
+        // --- 8. دالة لتحديث عرض النتائج ---
+        function updateResultDisplay(area, pointsCount, accuracy) {
+            resultDiv.innerHTML = `
+                <div class="info-item"><strong>المساحة:</strong> ${area} متر مربع</div>
+                <div class="info-item"><strong>عدد النقاط:</strong> ${pointsCount}</div>
+                <div class="info-item"><strong>دقة الـ GPS:</strong> ${accuracy}</div>
+            `;
+        }
+
+        // تحديث عرض النتائج الأولية عند تحميل الصفحة
+        updateResultDisplay("0", "0", "غير معلوم");
+
+    </script>
+</body>
+</html>
